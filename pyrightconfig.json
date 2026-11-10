@@ -1,0 +1,29 @@
+{
+    // SQLAlchemy 的双向 relationship 要求两个模型用 TYPE_CHECKING 互相 import
+    // （官方推荐写法），这些 import 只存在于「类型检查阶段」，运行时不会执行，
+    // 并不构成真实的循环依赖。静态检查器基于导入图的循环检测在此属于误报，故关闭。
+    "reportImportCycles": "none",
+
+    // 注意：一旦给某个目录指定 executionEnvironments，该目录下文件的「模块搜索基准」
+    // 就会变成这个 root。所以必须用 extraPaths 把项目根补回来，
+    // 否则 repository/ 里的 from models import ... 会被判定为导入失败。
+    "executionEnvironments": [
+        {
+            // tools/ 下是标准库 sqlite3 脚本，下面两条规则在此属于过度严格：
+            //   reportUnusedCallResult —— cur.execute(...) 是副作用调用，返回值本就该忽略；
+            //   reportAny              —— sqlite3 的类型存根大量返回 Any。
+            "root": "tools",
+            "extraPaths": ["."],
+            "reportUnusedCallResult": "none",
+            "reportAny": "none"
+        },
+        {
+            // repository/ 的 search 是「按字段名动态拼 WHERE」的组合查询，
+            // **filters 天然是 Any 场景，无法给出精确类型。
+            "root": "repository",
+            "extraPaths": ["."],
+            "reportAny": "none",
+            "reportExplicitAny": "none"
+        }
+    ]
+}

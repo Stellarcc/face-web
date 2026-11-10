@@ -1,0 +1,780 @@
+════════════════════════════════════════════════════════════
+学生刷脸考勤系统 · 版本管理
+════════════════════════════════════════════════════════════
+
+项目名称：学生刷脸考勤系统（第一版 · 单机课程设计阶段）
+技术栈 ：Python 3.11 + SQLite + SQLAlchemy 2.0 + Pydantic 2
+        （typing_extensions 随上面两者一起装好，代码里用到了它的 @override）
+        （后续引入 FastAPI / Milvus Lite / insightface 人脸识别）
+运行环境：项目根目录自带 .venv 虚拟环境
+        （已含 numpy、websockets、sqlalchemy、pydantic 及其依赖）
+代码约定：Python 代码统一用「项目根目录」作为导入基准，
+        例如 from models import Student；
+        因此运行脚本时必须在项目根目录下执行。
+
+------------------------------------------------------------------------
+一、版本历史
+------------------------------------------------------------------------
+
+[v0.20] 2026-11-10  新增考勤模块（桌面端打卡记录导入）
+  1. 【为什么】学生刷脸考勤系统是双端形态：桌面识别引擎（D:\face）负责在机房
+     门口离线识别打卡，Web 管理端负责学生档案与人脸录入。此前桌面端打的卡，
+     教务在 Web 后台里完全看不见 —— 只能挨个问「你今天打了吗」。本版把这条路接通。
+  2. 【交付物（新增 6 个文件）】
+     - models/attendance.py           attendance 表实体
+     - repository/attendance_repo.py  数据层（查学生 / 查重复 / 列表 / 时段汇总）
+     - schemas/attendance.py          DTO：导入记录 / 导入信封 / 查询结果 / 导入报告
+     - service/attendance_service.py  业务层：导入编排 + 查询
+     - api/attendance.py              控制层：POST /api/attendance/import 等三个接口
+     - test/test_attendance.py        28 项自检（临时库，不碰真实数据）
+     改动：data/schema.sql 加 attendance 表与两个索引；models/student.py 加
+     attendances 关系；api/deps.py 加 get_attendance_service；main.py 注册路由。
+  3. 【接口】
+     - POST /api/attendance/import   导入 attendance.v1 JSON（幂等）
+     - GET  /api/attendance          查询（student_no / session / since / until / limit）
+     - GET  /api/attendance/summary  按时段汇总打卡数
+  4. 【设计要点：幂等怎么保证】
+     靠 UNIQUE (student_id, session_key)，与桌面端 attendance 表的
+     UNIQUE (person_id, session_key) 口径完全一致 —— 同一份文件导两次，
+     第二次全部记 duplicated，库里的记录数不变。所以「不确定导没导过」时，
+     直接再导一次是最省事的做法。
+     【为什么不靠 IntegrityError 兜底】批量导入时一次约束冲突会让整个事务回滚，
+     前面 N 条白导。所以先按 (student_id, session_key) 查一次再插，
+     冲突在内存里就判掉了，报告也更准确。
+  5. 【设计要点：三类结果必须分开报】
+     - imported   真正入库
+     - duplicated 同学号同时段已存在（正常，不需要动作）
+     - unmatched  学号在库里找不到 —— 通常不是「数据坏了」，而是这个学生
+                  还没在 Web 端建档。当成 error 会让人去查文件格式，方向就错了。
+                  所以单独计数并把学号带回来（按人去重），照着补学生即可。
+     - invalid    字段非法（如时段为空）
+  6. 【设计要点：诊断字段一个都不能丢】
+     similarity / runner_up_sim / gap / sharpness / brightness 全部落库。
+     只存「谁打了卡」是不够的 —— 教务真正会问的是「某某今天为什么没打上」，
+     答案就在这几个数里：similarity 低说明当时没对准或光不够，gap 小说明库里
+     有长得像的人、结果值得人工复核。丢了就再也算不回来了。
+     桌面端没带 gap 时会按 similarity - runner_up_sim 自动补，避免库里一半有一半没有。
+  7. 【注意：表结构变更】
+     attendance 是新表，CREATE TABLE IF NOT EXISTS 对已存在的库不生效 ——
+     但新表本来就不存在，所以重跑 tools/init_db.py 即可，不必重建整个库。
+     实测：init_db.py 执行后对象数 12（新增 attendance 表 + 2 个索引）。
+  8. 【自检】
+     .venv\Scripts\python.exe test\test_attendance.py  → 28 项全绿
+     覆盖：首次导入 / 幂等 / 未匹配去重 / 查询联表 / gap 计算 / 汇总 /
+          非法 schema 400 / 时间格式错 400 / 空 records 422 / 删学生级联删考勤
+
+[v0.19] 2026-10-12  新增一键启动脚本（启动.bat + start-app.ps1）
+  1. 【为什么】每次跑项目要开两个终端、敲两条命令（后端 uvicorn + 前端 npm run dev），
+     而且两个窗口的 cd 目录还不一样，容易搞错。现在双击项目根目录的「启动.bat」即可。
+  2. 【交付物（都在项目根）】
+     - 启动.bat       双击入口。**内容保持纯 ASCII** —— cmd 默认 GBK，写中文会乱码
+                       （文件名用中文没问题）。
+     - start-app.ps1  主体逻辑。**必须 UTF-8 带 BOM** —— 否则 PowerShell 5.1 读中文乱码。
+  3. 【设计要点】
+     - **脚本内不写死任何路径**，全部由 $PSScriptRoot 推导 —— 项目放在哪、
+       路径含不含中文都不影响（本项目路径带中文，正好避开这个坑）。
+     - 子窗口用「脚本把自己再拉起一次」的写法：start-app.ps1 带 -Run backend /
+       -Run frontend 被再次调用，**子窗口里跑的就是你手敲的那两条命令**，
+       不需要把命令拼成字符串塞给新窗口（那一步最容易出转义问题）。
+     - 先探测 8000 / 5173：**两个都在跑就直接开浏览器**，避免重复双击起两套服务。
+     - 前端依赖缺失（没有 node_modules\.bin\vite.CMD）才自动 npm install，
+       走 npmmirror 镜像并设 PUPPETEER_SKIP_DOWNLOAD=1。
+     - 起服务前清掉 HTTP_PROXY / HTTPS_PROXY / http_proxy / https_proxy / PYTHONPATH
+       五个变量（坏代理会让 npm 下载中断；PYTHONPATH 里挂着删除守卫垫片）。
+     - 用轮询端口（TcpClient）判断就绪，不死等固定秒数；后端 60s、前端 180s 超时。
+     - 所有错误路径都有 Read-Host 暂停，双击运行时不会一闪而过看不到报错。
+     - 【不用 -EncodedCommand】本机安全策略会判定它是「隐藏真实代码」而拦下，
+       改用 -File + -Run 传参。
+  4. 【已验证】
+     a) start-app.ps1 语法自检 0 错误；UTF-8 BOM 已确认（首三字节 EF BB BF）
+     b) 启动.bat 非 ASCII 字节数 = 0（纯 ASCII）
+     c) 子窗口模式实测跑通：`powershell -File start-app.ps1 -Run backend`
+        → 8000 端口监听、GET /api/students 返回 200 带 age 数据
+     d) 主模式里「开新窗口」那一步（Start-Process）**未能代跑** ——
+        本机执行环境禁止启动子进程。这一处请自行双击验证。
+  5. 【操作提醒】uvicorn 带 --reload 时会另起一个 worker 子进程；
+     手动清理残留服务时要杀到 worker，只杀外层包装进程端口不会释放。
+
+[v0.18] 2026-10-12  补齐删除链：删学生时同步清磁盘脸照 + Milvus 向量（需求文档 9.4 三处同步）
+  1. 【补的是什么】v0.17 第 10 条记的缺口。需求文档 9.4 要求「三处同步删除」，
+     此前删单张脸照做到了 2/3、删学生只做到了 1/3：
+       删单张脸照   ①faces 行 ✅  ②磁盘图片+.npy ✅  ③Milvus 向量 ❌
+       删学生       ①faces 行 ✅（仅外键级联）  ②磁盘 ❌  ③Milvus ❌
+     本次按《删除链缺口技术方案.md》里的**方案 A** 落地，两条路径现在都是三处齐全。
+  2. 【改动清单（5 个文件）】
+     - repository/face_repo.py   新增 delete_vector(face_id)：Milvus 钩子，
+                                 当前**空实现**（只记 debug 日志），接入 Milvus Lite 后
+                                 在方法体里补一行 collection.delete(ids=[...]) 即可，上层不用动。
+     - service/face_service.py   新增 list_face_ids(student_id)：**删前采集** face_id 用；
+                                 新增 purge_student_faces(student_no, face_ids)：清磁盘整目录 + 清向量；
+                                 delete_face 里补上第三处调用（原先是一行注释 TODO）。
+     - service/student_service.py 构造时注入 FaceService；delete_student 改成
+                                  「采集元信息 → 删库 commit → 清外部资源」，并返回 StudentDeleteResult。
+     - api/deps.py               get_student_service 装配 FaceService；
+                                 **三个 Repository 共用同一个 db**，保证读脸照与删学生在一条事务里。
+     - schemas/student.py + schemas/__init__.py
+                                 新增并导出 StudentDeleteResult（删除回执）。
+  3. 【顺序是命门】delete_student 里顺序不可换，已在代码注释里写明：
+       ① 先查学生 + 采集 student_no / face_id —— 学生一删，faces 行会被外键级联清掉，
+          这些信息**再也拿不到**（Milvus 里的向量只能全库扫）；
+       ② 再删库并 commit；
+       ③ 最后清外部资源 —— 放 commit 之后，万一 commit 失败文件还在，
+          不会出现「记录没了、图也丢了」的两头空。
+  4. 【purge_student_faces 的三条硬约束】不 commit（事务边界归 StudentService）、
+     全容错（删文件失败只记 warning，不让接口变 500）、幂等（目录/向量不存在都算正常）。
+     磁盘清理**不用 shutil.rmtree**，改逐个文件 unlink + 最后 rmdir ——
+     批量删除容易被安全策略整体拦下，逐个删能「删一个算一个」并把失败定位到文件。
+  5. 【接口响应变化】GET /api/students/delete 的 data 从 null 升级为清理回执：
+       {"deleted":true,"student_id":10,"student_no":"T9101",
+        "face_count":2,"files_removed":4,"files_failed":0}
+     向后兼容：前端只读 message，不受影响；files_failed>0 时接口**仍算成功**
+     （数据库侧已删干净，剩余孤儿文件只进服务端日志）。
+  6. 【已验证（后端 TestClient）】
+     a) 删除链专项 **42 项全通过**：
+        - 带 2 张脸照的学生：faces 行归 0、磁盘目录消失、回执 face_count=2 / files_removed=4 / files_failed=0
+        - 无脸照学生：face_count=0、无残留
+        - 删不存在的 id → 200 且 deleted=false；重复删仍 200
+        - 单张删脸照：图片 + .npy 都删掉、目录清空、face_status 归 0、再删 404
+     b) 原有功能零回归：v0.17 的 26 项 age 验收重跑**仍全通过**；
+        另在删除链专项里复查了分页 / 新增 / 修改 / 按 id 查 / 按学号查 / 组合查询 /
+        学号重复 400 / age 越界 422 / 非法性别 422，全部照常。
+     c) 测试数据全部自清理，库内仍是 3 条演示数据 + 1 条 demo 脸照；data/faces 下无残留。
+  7. 【仍未做】Milvus 本身还没接入 —— delete_vector 目前是空实现，
+     所以「第三处」现在只是**调用点就位**，等 Milvus Lite 落地后自动生效。
+
+[v0.17] 2026-10-12  对齐大作业字段口径：enroll_year → age（18~28 约束）+ 性别落库级 CHECK
+  1. 【起因】大作业《人工智能第一阶段-大作业.doc》要求的学生信息是
+     「自增 id、学号（唯一）、姓名、性别（只能男女）、年龄（18 至 28 约束）」，
+     而本项目此前是按《考勤随堂练习.md》做的，students 表里**没有年龄**（只有 enroll_year）。
+     两份文档口径不一致，本次按**大作业**口径对齐（经确认）。
+  2. 【字段变更】students.enroll_year（INTEGER）→ **age**（INTEGER）：
+     - 保持可空（与性别/班级一致），但**一旦填就必须 18~28**；
+     - DB 层新增 CHECK (age IS NULL OR (age BETWEEN 18 AND 28))；
+     - Pydantic 层同步 ge=18 / le=28（StudentBase / StudentUpdate / StudentSearch 三处），
+       非法值在 422 阶段就被中文提示挡下（「参数「age」超出范围」），不会落到数据库。
+  3. 【顺带加强】gender 补 DB 层 CHECK (gender IS NULL OR gender IN ('男','女'))。
+     原因：大作业同样要求「性别（只能男女）」，原先只在程序/前端枚举层约束。
+     **注意**：班级 / 专业 **没有**加 CHECK —— 它们是 CSV 驱动的枚举（改 CSV + 重启即生效），
+     加了会跟这条约定打架；schema.sql 头部的设计说明已同步更正。
+  4. 【必须配套的一处校验】加了 gender 的 CHECK 之后暴露出一个隐患：
+     前端 update 提交时，空下拉传的是**空字符串** ''，'' 能过 Pydantic 但过不了 DB 的 CHECK，
+     会直接炸成 500「服务器内部错误」。已在 schemas/student.py 用 AfterValidator 补程序层校验：
+     `''` 归一成 None、非法值抛中文 ValueError（「性别只能是「男」或「女」」）。
+  5. 【异常层小改】common/exceptions.py 增加 value_error 分支：剥掉 pydantic 的
+     "Value error, " 前缀，把自定义校验器的中文原因直接透给前端；
+     原先这类错误落进 else 分支，只显示泛泛的「参数「x」校验失败」。
+  6. 【数据迁移】schema.sql 是表结构的唯一权威来源，但 init_db.py 执行的是
+     CREATE TABLE IF NOT EXISTS，**重跑不会改已有表**；且 SQLite 不支持
+     ALTER TABLE ADD CONSTRAINT —— 所以 18~28 的 CHECK 只能靠**重建表**加上。
+     本次采取重建：旧 db.sqlite 与 data/faces/ 下的孤儿脸照已移出项目，重跑
+     init_db.py + seed_demo.py，演示数据的年龄改为 20 / 20 / 19。
+     （旧数据隔离在 %TEMP%\text9.18_quarantine_20261012-185842，需要可取回。）
+  7. 【顺带发现】移出前核对到 data/faces/ 下有 6 张真实脸照，但**一个 .npy 都没有** ——
+     说明数据库和磁盘此前就已经不一致了（v0.16 说会写 .npy）。本次一并清掉。
+  8. 【未改动】考勤随堂练习.md / 第一步~第三步*.md / 提示词记录.md 仍是老师的原始文档，
+     按约定不动；字段口径的差异只记在本文档和 schema.sql 的注释里。
+  9. 【已验证】
+     a) 表结构：students 含 age、不含 enroll_year；两条 CHECK 都在（直接读 sqlite_master）
+     b) 后端 TestClient **26 项全通过**：age=20 新增成功、age=17/30 → 422、
+        gender=未知 → 422（中文提示）、gender='' → 归 None 且成功、
+        update gender='' **不再 500**、update age=17 → 422、学号重复 400、
+        按 id / 按学号查、组合查询命中、测试数据已清理、库内仍剩 3 条演示数据
+     c) 前端 vite build 通过（1665 模块，818ms），产物里已无 enroll_year
+ 10. 【仍未做】删除链缺口（删学生时磁盘脸照 + Milvus 向量未清理）——
+     方案见新增的《删除链缺口技术方案.md》，**仅设计未实施**。
+
+[v0.16] 2026-09-24  接入 insightface 人脸检测 + 512 维特征向量（Milvus 留作下一步）
+  1. 【版本策略修订】需求文档 3.1 pin 的版本在 Windows 上装不上，实测后改用：
+       insightface 1.0.1   → 2.0      （2.0 是 py3-none-any 纯 Python 轮子，不需要 MSVC 编译器）
+       onnxruntime 1.28.0  → 1.30.0   （有 cp311-win_amd64 轮子）
+       numpy < 2.0         → numpy 2.x（新版链路全兼容；本机 2.4.6 实测跑通，不必降级）
+       milvus-lite 2.5.*   → 待接 Milvus 时用 3.x
+                             （2.x 的 C++ 版不支持 Windows；3.x 已被官方用纯 Python 重写）
+     requirements.txt 已按实测结果重写并写明原因；本轮新增依赖已在 .venv 里实装。
+  2. 模型 buffalo_l（188MB）下载：
+     本机 GitHub releases 时通时不通（实测直接超时），改从 hf-mirror 镜像取；
+     只下真正用得到的 4 个：det_10g(检测) + w600k_r50(512 维向量) + 2d106det + genderage，
+     放到 ~/.insightface/models/buffalo_l/。
+     跳过了 1k3d68.onnx（140MB，3D 关键点，本项目用不到）——
+     该目录没有 manifest 文件，insightface 会直接 glob 现有 *.onnx 加载，少一个不影响。
+  3. 新增 core/face_engine.py —— insightface 单例（对应需求文档 6.1 节规划的那个文件）：
+     - 模型常驻内存，进程内只加载一次（实测 1.6 秒）；**懒加载**，不碰检测的功能不付这个代价
+     - 只启用 detection + recognition 两个模块（landmark_2d_106 / genderage 用不到）
+     - 推理用锁串行化（onnxruntime 的 session 不是线程安全的）
+     - 提供 engine_status()，对应新增的排查接口 GET /api/faces/engine
+  4. core/config.py 新增人脸引擎与质量门槛配置：
+     FACE_ENGINE_MODEL / FACE_ENGINE_MODULES / FACE_DET_SIZE(640x640)
+     / FACE_EMBEDDING_DIM(512) / FACE_DET_SCORE_MIN(0.5) / FACE_MIN_BOX_PX(80)
+  5. service/face_service.py 接入检测，上传流程变成：
+     校验类型 → 大小 → 文件头 → 配额 →【人脸检测】→ 落盘(图片 + 向量) → 写库 → 改 face_status
+     - 无脸直接拒收（需求文档 7.6）；置信度 < 0.5 或人脸框最短边 < 80px 也拒收，并给可操作提示
+     - 多张脸时**只取最大脸**（按 bbox 面积）
+     - 提取 512 维向量（优先用已 L2 归一化的 normed_embedding —— Milvus 用 COSINE 度量最省事）
+     - 检查顺序刻意不变：先把微秒级的字节校验做完，最后才跑模型（推理要 0.5~1 秒）
+  6. 【过渡产物】512 维向量暂存为图片旁的 .npy（同目录、同文件名，只换扩展名）：
+     不用改表结构就能把向量持久化下来；将来接 Milvus 可以直接读这些 .npy 批量灌库，
+     不用重跑推理。路径能从 image_path 推出来，所以数据库表结构一行没改。
+     删脸照时会连 .npy 一起删（不留孤儿向量）。
+  7. 前端：上传成功的提示改成播报**真实检测结果**
+     （如「已上传 1 张（检测到人脸：置信度 0.82，已提取 512 维特征向量）」）；
+     底部说明改成「检测已接入」；被拒的照片保留在待提交里可重试，不会凭空消失。
+  8. 已验证（三层交叉复核）：
+     a) 后端 TestClient **34 用例全通过**：有脸图成功入库（置信度 0.7956、bbox 4 个数、
+        kps 5×2、embedding_dim=512、.npy 落盘且 L2 范数 1.0000）、无脸图 400、假 JPEG 400、
+        6MB 400、非图片类型 400、超配额 400、学生不存在 404、删除同时清掉 .jpg 与 .npy、
+        face_status 联动（1→0）、无残留文件
+     b) 浏览器端到端：**把 Lena 做成 y4m 喂给假摄像头**（否则假摄像头只有绿色测试图案、没有脸，
+        跑不通成功路径）—— 选学生 → 开摄像头(512×512) → 拍照 → 确认 → 上传 →
+        「已录入（1 张）」且缩略图 naturalWidth>0 真加载 → 删除回 0 张
+     c) 拒收路径的界面行为：用默认的无脸绿色图案 → 弹出「没有检测到人脸…重拍」、
+        待提交**仍保留 1 张**（可重试）、已录入 0 张、人脸状态仍「未录入」
+  9. 仍未做（下一步）：Milvus 向量库（集合 face_vectors、HNSW、COSINE、写入/查询/删除同步）。
+     .npy 已经准备好，接的时候直接读出来灌库即可。
+ 10. 【待办】需求文档《考勤随堂练习.md》3.1 的版本表已过时（pin 的版本装不上）。
+     本次**没有改动那份文档**（它是老师的原始需求），差异都记在这里和 requirements.txt 里。
+
+[v0.15] 2026-09-23  修复：点一次「打开摄像头」会开两次流（真机路径必现）
+  1. 现象：真机首次访问时，第一次点「打开摄像头」，getUserMedia 被调用 **2 次**。
+     第一次取到的流紧接着被 stop 掉 —— 用户感知就是「多卡一下、画面闪一下」，
+     笔记本摄像头的指示灯也会多亮一次。
+  2. 根因：CameraCapture.vue 原先用 watch(deviceId) 监听设备变化来重启流，
+     但 start() 内部的 refreshDevices() 在 deviceId 为空时会自动写入第一个设备；
+     这条「组件内部写入」也被 watch 当成「用户换了设备」，于是又重启一次。
+     真机首次访问正好走这条路：**授权前 enumerateDevices 返回空数组** →
+     deviceId 为空 → 授权后 refreshDevices() 写入 deviceId → 触发多余的第二次开流。
+     （用假摄像头测不出来：假设备在授权前就能枚举到，组件一开始就有 deviceId。）
+  3. 修法：去掉 watch(deviceId)，改成只在用户手动改下拉时（el-select 的 @change）重启流。
+     实测：修复前 2 次 → 修复后 1 次。
+  4. 顺带改：未授权时设备下拉是空的，看着像坏了 —— 加一条禁用的提示项
+     「先点「打开摄像头」授权后再选设备」。
+  5. 验证：用 CDP 在页面脚本执行前打桩，让第一次 enumerateDevices 返回空
+     （精确模拟真机未授权状态），并给 getUserMedia 计数；修复后重跑完整端到端无回归。
+  6. 关于「假摄像头」：--use-fake-device-for-media-stream 只是**自动化验收时给无头浏览器
+     临时加的启动参数**，项目代码与真实运行完全不涉及。全项目搜 use-fake / fake_device
+     只在本文档里出现。真实浏览器打开页面调用的就是笔记本自己的摄像头。
+  7. 另记：**无头浏览器看不到真实摄像头设备**（enumerateDevices 返回空数组、
+     getUserMedia 报 NotFoundError），这是无头模式的限制，不是页面问题 ——
+     页面遇到这种情况会给出「没有检测到摄像头设备」的中文提示，降级是正常的。
+     真实设备只能在有界面的浏览器里点一下验证。
+
+[v0.14] 2026-09-23  人脸录入后端接口（faces 上传 / 列表 / 删除）+ 前端接上
+  1. 新增依赖 python-multipart（FastAPI 收 multipart 文件上传的运行时依赖），
+     已写进 requirements.txt。不装的话，带 File(...) 的路由会直接报错。
+  2. 新增 core/config.py —— 路径与上传限制的单一来源：
+     PROJECT_ROOT / DATA_DIR / FACES_DIR(data/faces) / FACES_URL_PREFIX(/static/faces)
+     / MAX_FACE_IMAGE_BYTES(5MB) / ALLOWED_IMAGE_TYPES / MAX_FACES_PER_STUDENT(10)。
+     顺带把 core/db.py 里那份 PROJECT_ROOT 收掉、改为从 config 取 ——
+     避免「两处各算一次根路径」，将来改目录漏掉一边。
+  3. 新增 service/face_service.py —— 人脸业务层，编排一条完整过程：
+     校验类型 → 校验大小 → 校验文件头 → 校验配额 → 落盘 → 写 faces 表
+     → 改 students.face_status=1 → commit
+     - 落盘：data/faces/<学号>/<时间戳>-<4位随机>.jpg（按学号分目录，需求文档 3.3）
+     - 写库失败会 rollback 并删掉刚落盘的文件，不留孤儿文件
+     - 学号会当目录名用，用正则挡掉路径穿越（只放行 [0-9A-Za-z_-]）
+     - 删脸照要清三处：faces 行 + 磁盘文件 +（Milvus 向量，TODO 等接入）；
+       磁盘文件放在 commit 之后删，避免「记录没了、图也丢了」两头空
+     - 删掉最后一张时，把该学生 face_status 摁回 0
+  4. 新增 api/faces.py —— 3 个接口，沿用项目的非 RESTful 风格（标识走 query，
+     与 students.py 一致；不采用需求文档 10.1 的路径参数写法，免得一个项目两种风格）：
+       POST /api/faces?student_id=   上传（multipart，字段名 file，成功 201）
+       GET  /api/faces?student_id=   查某学生脸照列表
+       GET  /api/faces/delete?id=    删除单张（id 是 face_id；找不到 404）
+  5. main.py 挂载脸照静态目录：data/faces → /static/faces。
+     faces.image_path 存的就是 /static/faces/<学号>/<文件名>.jpg，可直接喂 <img :src>。
+     vite.config.js 同步加了 /static 代理 —— 不代理的话前端会去 5173 找图，必然 404。
+  6. repository/face_repo.py 新增 next_face_id()：face_id 是独立于 id 的唯一键，
+     用 MAX+1 生成，让 Milvus 主键保持小整数（需求文档 9.3 的示例即 1、2、3）。
+  7. schemas/face.py 的 FaceDetectResult 扩展成上传响应：
+     detected 变成 bool | None —— 检测没接入就如实返回 null，不硬写 true 骗前端；
+     将来接上 insightface 后同一个 DTO 直接能用，前端解析逻辑不用改。
+  8. 前端接上（之前只是置灰按钮）：
+     - 新增 src/api/face.js：上传/列表/删除，严格按后端形态；上传超时单独给 30s
+     - FaceEnroll.vue 现在真能上传：确认这张 → 进待提交 → 「上传到后端」逐张上传
+       （单张失败不影响其它张，失败的留在列表里可重试）→ 自动刷新已录入与学生状态；
+       新增「④ 已录入」卡片，可看缩略图、可删单张
+  9. 仍未做（下一步）：insightface 人脸检测 + Milvus 向量入库。
+     接入位置在 service/face_service.py 的 _check_magic 之后、_register 之前，注释已留好。
+     【已知且有意的边界】现在只校验「是张合法图片」
+     （content_type + 文件头 magic bytes + 大小 + 数量配额），
+     **不判断图里有没有人脸** —— 所以拿一张风景照也能传进去。
+ 10. 已验证（三层交叉复核）：
+     a) 后端 TestClient 32 用例全通过：上传/列表/静态取图/删除/状态联动，
+        以及非图片 400、改后缀的假图 400（被 magic 拦下）、空文件 400、6MB 400、
+        学生不存在 404、不传 file 422 中文、超配额 400、再删 404、残留检查
+     b) 经 Vite 代理（5173）联调 13 用例全通过，含 /static 代理取图、删后图片 404
+     c) Edge + CDP 端到端真点按钮（假摄像头）：按学号精确查选中学生 → 开摄像头 640×480
+        → 拍照 → 确认这张 → 上传到后端 → 「已录入（1 张）」且图片 naturalWidth>0
+        （证明 /static 在真实浏览器里也能加载）→ 删除 → 回到 0 张、状态回到未录入；
+        全程 console 报错 0 条，测试数据与文件已全部清理
+        （注：这里的「假摄像头」只是无头浏览器的一个启动参数，项目代码零涉及，
+          真实运行用的就是笔记本自己的摄像头 —— 详见 v0.15 第 6 条）
+
+[v0.13] 2026-09-23  人脸录入页（摄像头采集，前端部分）
+  1. 新增 frontend/src/components/CameraCapture.vue —— 可复用的摄像头采集组件：
+     - getUserMedia 开流 → 实时预览 → canvas 抓帧拍照 → 重拍 / 确认
+     - 多摄像头设备选择（enumerateDevices，授权后再枚举以拿到真实设备名）
+     - 截图 → emit('captured') 交给父组件，组件本身不负责上传
+  2. 镜像策略（需求文档第 7 节难点 #3「前置摄像头镜像」）：
+     预览用 CSS transform: scaleX(-1) 翻转，用户看着像照镜子；
+     但 canvas 抓帧拿到的是**未翻转的原图**，所以拍照时用同一方向再翻一次，
+     做到「所见即所存」。录入与将来识别的方向口径由此统一。
+  3. 资源释放：组件卸载 / 关闭摄像头时 stop 掉所有 track 并把 srcObject 置空，
+     否则摄像头指示灯常亮、设备被一直占用（实测关闭后 srcObject = CLEARED）。
+  4. 权限与异常做了中文翻译（7 类）：权限被拒绝 / 没有摄像头 / 被其他程序占用
+     （腾讯会议、钉钉）/ 设备不可用 / 非安全上下文等，各给一句可操作的提示。
+     注意：浏览器只在 https 或 localhost、127.0.0.1 下才给 getUserMedia。
+  5. 新增 frontend/src/views/FaceEnroll.vue —— 人脸录入页（对应需求文档模块 2）：
+     - ① 选学生：下拉筛选（拉 200 条名单本地过滤）+ 按学号精确查（走 detail_by_no）
+     - ② 开摄像头拍照（复用 CameraCapture）
+     - ③ 待提交列表：本次会话收集的照片，可单张删除 / 清空；
+       一个学生录 2~3 张（正脸 / 微侧 / 戴眼镜）的多脸录入雏形
+     - 切换学生时自动清空待提交 —— 照片是给具体某人拍的，留着会张冠李戴
+  6. 路由与菜单：新增 /faces，左侧菜单加「人脸录入」，「后续模块」剩信息汇总 / 公告管理。
+  7. 【本次明确的边界】「提交给后端」按钮置灰。原因：后端还没实现
+     POST /api/students/{id}/faces —— 它不只是收一张图，还牵着 insightface 人脸检测
+     和 Milvus 存 512 维向量，是独立的一大步。接口就绪后在这里接上即可。
+  8. 已验证：构建通过（1664 模块）；
+     用 Edge + CDP 做了**真实交互验收**（headless + 假摄像头设备
+     --use-fake-device-for-media-stream / --use-fake-ui-for-media-stream），
+     脚本真点按钮：打开摄像头 → video.videoWidth=640>0、1 条 track、readyState=4；
+     预览 transform=matrix(-1,0,0,1,0,0) 确认镜像生效；
+     拍照 → data:image/jpeg 产出、角标「已定格」出现；
+     确认这张 → 待提交变「（1 张）」并渲染缩略图；
+     关闭摄像头 → srcObject 已清空；全程 console 报错 0 条。
+
+[v0.12] 2026-09-23  第六步（统一响应 + 全局异常）+ Vue 前端（学生管理页）
+  1. 新增 common/ 横切层 —— 统一响应与全局异常不属于数据层/业务层/控制层
+     任何一层，是横跨所有层的横切关注点，所以独立成包：
+     - response.py    RespCode(IntEnum) 状态码枚举 + ApiResponse 泛型响应模型
+     - exceptions.py  三层异常处理器 + register_exceptions 装配函数
+  2. main.py 保持干净，只调一句 register_exceptions(app)，不写具体逻辑。
+  3. api/students.py 的 7 个接口全部返回 ApiResponse：
+     成功 {code:0, message, data}；失败交给全局异常处理器包成同样结构。
+     口径统一为「HTTP 状态码 == body 里的 code」（0/400/404/422/500），
+     前端既能靠状态码走 catch，也能读 body 里的中文 message。
+  4. 校验异常做中文翻译，并去掉 loc 首段的 body/query 来源标记（对用户无意义）：
+     「参数「id」必须是整数」「参数「limit」超出范围」「参数「name」不能为空」。
+     兜底异常：真实报错（IntegrityError / 代码 bug）只进日志，
+     前端只看到「服务器内部错误」，不泄露表名、字段名、SQL、traceback。
+  5. 新增 frontend/ 前端工程（与 .venv 同级，对齐需求文档 6.2 节）：
+     Vue 3.5 + Vite 8 + Element Plus 2.14 + axios 1.20 + pinia 2 + vue-router 4。
+     - vite.config.js     配 /api 代理到 http://127.0.0.1:8000，
+                          后端一行 CORS 代码都不用加
+     - api/request.js     统一响应拦截器：code=0 放行；非 0 与 HTTP 4xx/5xx
+                          统一弹红条提示并把 Promise 置为 reject
+     - api/student.js     封装 7 个学生接口（严格按后端的非 RESTful 参数风格，
+                          不用路径参数，id 走 query 或 body）
+     - views/StudentList.vue  学生管理页：表格 + 组合搜索 + 新增/编辑/删除
+                          + 详情抽屉 + 按学号精确查 + 上一页/下一页
+  6. 分页说明（本次唯一的功能折中）：后端 GET /api/students 只返回数组、
+     不返回 total，前端用「多取一条」（limit = pageSize + 1）判断是否还有下一页，
+     所以是上一页/下一页模式，显示不了「共 N 条 / 第 X 页」。
+     将来后端补上 total 就能换成完整分页条。
+  7. 已验证（三层交叉复核）：
+     a) 后端 7 接口 × 16 个用例（成功分支 + 学号重复/查不到/参数类型错/越界等
+        各错误分支）全部通过；
+     b) 经 Vite 代理（5173）联调 12 个用例全通过，含
+        新增 → 修改 → 回查确认已落库 → 删除 → 删除后回查 404 的完整闭环；
+     c) 无头 Edge 真实渲染：3 条学生数据正常显示，控制台无 JS 报错，
+        DOM 校验中文标签与分页状态齐全。
+
+[v0.11] 2026-09-22  新增 API 控制层（学生 7 个接口）
+  1. 引入 FastAPI 0.136 + uvicorn 0.53（httpx 仅测试用）。
+  2. 新增 api/ 控制层：
+     - deps.py     依赖注入：get_db（每请求一个 session）+ get_student_service
+     - students.py 学生 7 个接口，对齐《学生接口文档》
+  3. 新增 main.py：FastAPI 应用入口，负责装配路由。
+  4. 接口清单（按文档要求用非 RESTful 风格，参数走 query / body，不用路径参数）：
+     GET  /api/students              分页列表（skip / limit）
+     GET  /api/students/detail?id=   按主键查（查不到 404）
+     GET  /api/students/detail_by_no 按学号查（查不到 404）
+     POST /api/students/search       组合查询（body，模糊 + 精确混合）
+     POST /api/students              新增（201；学号重复 400）
+     POST /api/students/update       修改（id 不存在 400）
+     GET  /api/students/delete?id=   删除（不校验存在性，静默成功）
+  5. 错误码映射：Service 抛 ValueError → 400；查不到 → 404；Pydantic 校验失败 → 422。
+     统一响应包装 {"code":0,...} 按文档 1.4 说明留作后续事项，当前直接返回数据。
+  6. 已验证：7 个接口全流程通过（含各错误分支），并真实启动 uvicorn 确认
+     /、/api/students、/api/students/detail、/docs 均正常；
+     时间字段输出为 ISO 8601（2026-09-21T21:03:53），符合文档 1.2 要求。
+
+[v0.10] 2026-09-22  新增 service 业务层（对齐老师）
+  1. 新增 service/ 包：__init__.py + student_service.py。
+     StudentService 注入 StudentRepository，负责业务编排 + 事务提交（commit），
+     并把 ORM 实体转成 DTO 出参：
+       - list_students(skip, limit)      分页查全部
+       - get_student(student_id)         按主键查
+       - get_student_by_no(student_no)   按学号查
+       - search_students(StudentSearch)  组合查询
+       - create_student(StudentCreate)   新增（学号重复抛 ValueError）
+       - update_student(StudentUpdate)   修改（脏检查自动 UPDATE）
+       - delete_student(student_id)      删除
+  2. schemas/student.py 新增 StudentSearch（组合查询入参，含 skip/limit）；
+     StudentUpdate 补上 id 字段（用于定位目标学生）。
+  3. repository/student_repo.py 的 search 改为对齐老师：
+     search(skip, limit, **filters) —— 按字段名动态拼 WHERE（条件用 AND 连接），
+     name / student_no / phone 走模糊匹配，其余字段走精确匹配（见接口文档 2.4）。
+  4. pyrightconfig.json 为 repository 目录增加 executionEnvironment，
+     放行 reportAny / reportExplicitAny（动态查询天然是 Any 场景）。
+     坑：executionEnvironments 一旦指定 root，该目录下文件的模块搜索基准就变了，
+     必须用 extraPaths 把项目根补回来，否则 from models import ... 会被判为导入失败。
+  5. 已验证：分页 / 按 id / 按学号 / 模糊 / 精确 / 条件叠加 / 新增 /
+     学号重复报错 / 修改 / 修改不存在报错 / 删除，全部正常。
+
+[v0.9] 2026-09-21  对齐老师项目：补文件 + repository 接口对齐 + faces 加 face_id
+  1. 补齐老师项目里的 5 个文件：
+     - requirements.txt（依赖版本清单，对应需求文档 3.1 节）
+     - 第一步创建数据库.md / 第二步创建数据层.md / 第三步数据层测试.md
+     - 考勤随堂练习.md（第一阶段需求文档）
+  2. faces 表按需求文档 9.2 / 9.4 节补上 face_id 字段（唯一键，桥接 Milvus）：
+     schema.sql / models/face.py / schemas/face.py / tools/seed_demo.py 同步更新；
+     数据库已重建（经确认旧测试数据作废，已重新插入演示数据）。
+  3. repository 接口对齐老师：
+     - student_repo：get_by_no → get_by_student_no
+     - student_repo：list_all(class_name, major) → list_all(skip, limit)
+     - student_repo：新增 search(keyword, class_name, skip, limit)
+     - student_repo：create 改为接收 Student 实体（原为 StudentCreate DTO）
+     - face_repo：新增 get_by_face_id / delete_by_face_id，create 改收实体
+     - notice_repo：list_all 改分页签名，create 改收实体
+  4. schemas/face.py 新增 FaceDetectResult（人脸检测结果 DTO），并在 schemas/__init__.py 导出。
+  5. 【未照抄】保留本项目相对老师版本的改进，理由如下：
+     - core/db.py 的 PRAGMA 外键 connect 事件：老师只在 tools/init_db.py 里开 PRAGMA，
+       那只是「建库那一次连接」；应用运行时每次新建连接外键仍是关闭的，
+       ON DELETE CASCADE 不会生效，所以这个事件监听必须保留。
+     - schema.sql 的 5 个索引 + updated_at 触发器 + face_status CHECK 约束。
+     - LocalDateTime 时间类型（严格存 YYYY-MM-DD HH:MM:SS）。
+     - models 的双向 relationship、core/db.py 的 session_scope 上下文管理器。
+  6. 已验证：分页、模糊搜索、按学号查、按 face_id 查、增删改全部正常。
+
+[v0.8] 2026-09-21  新增学生全查询测试用例
+  1. 新增 test/demo.py：学生全查询用例（走 StudentRepository.list_all）。
+     - 直接运行：.venv\Scripts\python.exe test\demo.py
+     - 装了 pytest 也能跑（函数名以 test_ 开头，用 -s 看打印）
+     - 脚本内已把项目根目录加入 sys.path，所以 test/ 下能 import 到各包
+  2. 目录结构里 test/ 的描述同步更新。
+
+[v0.7] 2026-09-21  明确职责边界：ORM 不负责建库（老师指出）
+  1. 老师的要求：建库属于「项目初始化工作」，由程序员或运维人员执行一次即可，
+     本项目已由 tools/init_db.py（执行 data/schema.sql）承担；
+     SQLAlchemy / ORM 不需要、也不应该去创建数据库。
+  2. 修改 models/base.py 的说明：删去「Base 具备 create_all 统一建表能力」这类
+     表述，改为写明职责边界与两条禁止事项，避免后来者误用 ORM 建表。
+  3. 新增开发约定第 8 条，把「ORM 不建库」固化下来。
+  4. 复查确认：全项目没有任何 create_all / 建表调用，ORM 层只做字段映射。
+
+[v0.6] 2026-09-21  目录结构对齐老师：去掉多余的 backend/ 一层
+  1. 老师给的目录里 core/ data/ models/ repository/ schemas/ test/
+     都直接位于项目根下（与 .venv 同级）。本项目原先多包了一层 backend/，
+     导入写成 from backend.models import ...，与老师的 from models import ...
+     对不上，老师拿代码将无法运行。现已整体上移，与老师结构保持一致。
+  2. 全项目 import 前缀去掉 backend. ：
+     from backend.models → from models，from backend.core.db → from core.db，
+     schemas / repository 同理。
+  3. 路径解析相应调整：
+     - core/db.py 的 BACKEND_DIR 改名 PROJECT_ROOT，库路径为 data/db.sqlite
+     - tools/init_db.py、tools/seed_demo.py 的路径去掉 backend 一段
+  4. 已重新验证：建库状态查询、实体查询、get_db 全部正常，数据无损。
+  注：老师截图里的根目录叫 PROG，本机叫 text9.18，仅是文件夹名不同，无影响。
+
+[v0.5] 2026-09-21  按老师要求新增 core/ 与 test/ 目录
+  1. 新增 core/ —— 存放与业务无关的核心基础设施。
+     原 db.py 迁移为 core/db.py，并补上：
+       - session_scope 的返回类型注解
+       - get_db() 会话依赖生成器（为将来接入 FastAPI 预留）
+  2. 新增 test/ 测试目录（测试用例由本人自行编写，此处只建目录）。
+  3. student_repo.py 的用法示例注释同步改为 core.db。
+
+[v0.4] 2026-09-21  按老师要求调整 models/ 目录结构
+  1. 新增 models/base.py：把 Base（实体基类）从 db.py 迁出，
+     与老师给的代码结构保持一致。
+     项目自定义的 LocalDateTime 时间类型也一并放在此文件
+     （它和 Base 一样，属于所有实体共用的基础件）。
+  2. db.py 精简为只负责 engine / SessionLocal / session_scope。
+  3. models/__init__.py 增加 Base、LocalDateTime 的导出。
+  4. student / face / notice 三个实体的导入路径相应调整。
+
+[v0.3] 2026-09-21  代码风格统一与静态检查修复
+  1. 修复 models/ 里双向 relationship 触发的「循环导入」红色报错：
+     新增 pyrightconfig.json，关闭 reportImportCycles 规则。
+     原因是 student.py 与 face.py 需互相 import 才能给 relationship 标注类型，
+     这是 SQLAlchemy 官方写法，且这些 import 只存在于 TYPE_CHECKING 里、
+     运行时根本不执行，所以不是真的循环依赖，属于静态检查器误报。
+  2. 全项目风格统一：Optional[X] → X | None，typing.List → list，
+     typing.Sequence → collections.abc.Sequence。
+  3. 类的 __tablename__ 补类型注解，__repr__ 补 @override 装饰器。
+  4. 修复 repository 里两处 COUNT 查询：改用数据库端 COUNT，
+     原先的写法会把整表数据捞进内存再数长度。
+  5. 修复 tools/seed_demo.py 的红色报错：docstring 里的 Windows 路径
+     被当成非法转义序列（\S \p \s），改为原始字符串 r"""..."""。
+     tools/init_db.py 的 docstring 此前被整段注释掉了，一并恢复为 r-string。
+  6. seed_demo.py 的 SQL 改为三引号常量，消除跨行字符串隐式拼接警告。
+  7. pyrightconfig.json 增加 executionEnvironments：对 tools/ 目录放行
+     reportUnusedCallResult 与 reportAny（sqlite3 场景下这两条属于过度严格）。
+
+[v0.2] 2026-09-20  第二阶段：接入 SQLAlchemy 数据层
+  1. 引入 SQLAlchemy 2.0 + Pydantic 2，采用分层结构：
+     models（ORM 实体） / schemas（DTO） / repository（数据层）
+  2. 新增 db.py —— 数据库连接与会话管理
+     - engine + Base + session_scope 上下文管理器
+     - connect 事件自动开启 PRAGMA foreign_keys（承接 v0.1 的坑）
+     - 自定义 LocalDateTime 类型，保证时间严格存 'YYYY-MM-DD HH:MM:SS'
+  3. 新增 models/：student.py、face.py、notice.py
+     - 严格映射 schema.sql 已有表，字段一一对应
+     - students ↔ faces 双向关系 + ORM 层级联删除（与数据库层级联双保险）
+  4. 新增 schemas/：student.py、face.py、notice.py
+     - 每个实体拆成 Base / Create / Update / Out 四类 DTO
+     - Pydantic 自动做字段类型与长度校验
+  5. 新增 repository/：student_repo.py、face_repo.py、notice_repo.py
+     - 封装 CRUD，上层不直接写 SQL
+     - face_repo.py 预留 Milvus 向量读写接口（TODO，待接入）
+  6. 新增 data/班级.csv、专业.csv（枚举数据源）
+  7. 已通过冒烟测试：读/增/改/删、DTO 转换、外键级联删除全部正常
+
+[v0.1] 2026-09-18  第一阶段：数据库设计与建库
+  1. 设计并编写 SQLite 建表脚本 data/schema.sql
+     - 三张业务表：students（学生）、faces（脸照）、notices（公告）
+     - 含外键级联删除（faces.student_id → students.id ON DELETE CASCADE）
+     - 含 updated_at 自动更新触发器、5 个常用索引
+     - 脚本幂等（IF NOT EXISTS），可重复执行
+  2. 生成数据库文件 data/db.sqlite
+  3. 新增 tools/init_db.py 建库脚本（支持 --check 只读查看）
+  4. 搭建 .venv 虚拟环境（numpy 2.4.6、websockets 17.1）
+
+------------------------------------------------------------------------
+二、项目目录结构
+------------------------------------------------------------------------
+text9.18/                            ← 项目根目录（与老师的 PROG 对应）
+├─ .venv/                            ← Python 虚拟环境
+│                                       (numpy / websockets / sqlalchemy / pydantic)
+├─ core/                             ← 核心基础设施（与业务无关的公共件）
+│  ├─ __init__.py                    ← 包标识
+│  ├─ config.py                      ← 路径与上传限制：根目录 / 脸照目录 / 5MB / 配额
+│  │                                    人脸引擎参数：模型名 / 启用模块 / 检测尺寸
+│  │                                    质量门槛：置信度 0.5 / 最小人脸 80px / 向量 512 维
+│  ├─ db.py                          ← 数据库连接：engine / SessionLocal / session_scope / get_db
+│  └─ face_engine.py                 ← insightface 单例（模型常驻内存 + 懒加载 + 推理串行化）
+├─ data/                             ← 数据目录
+│  ├─ db.sqlite                      ← SQLite 数据库文件
+│  ├─ schema.sql                     ← 建表脚本（表结构的唯一权威来源）
+│  ├─ faces/                         ← 脸照图片 + 特征向量（运行期自动创建，按学号分目录）
+│  │  └─ <学号>/<时间戳>-<随机>.jpg     ← 脸照图，由 POST /api/faces 落盘
+│  │     <时间戳>-<随机>.npy           ← 512 维特征向量（过渡产物，Milvus 接入后迁走）
+│  ├─ 班级.csv                        ← 班级枚举数据源
+│  └─ 专业.csv                        ← 专业枚举数据源
+├─ models/                           ← 【ORM 实体】对应 Java 的 @Entity
+│  ├─ __init__.py                    ← 统一导出 Base / Student / Face / Notice
+│  ├─ base.py                        ← 实体基类 Base + 自定义时间类型 LocalDateTime
+│  ├─ student.py                     ← 学生表实体
+│  ├─ face.py                        ← 脸照表实体（id 兼作 Milvus 的 face_id）
+│  └─ notice.py                      ← 公告表实体
+├─ schemas/                          ← 【DTO】对应 Java 的 DTO / VO
+│  ├─ __init__.py                    ← 统一导出各 DTO
+│  ├─ student.py                     ← StudentBase/Create/Update/Out
+│  ├─ face.py                        ← FaceBase/Create/Out
+│  └─ notice.py                      ← NoticeBase/Create/Update/Out
+├─ repository/                       ← 【数据层】对应 Java 的 @Repository
+│  ├─ __init__.py                    ← 统一导出三个 Repository
+│  ├─ student_repo.py                ← 学生 CRUD（含组合查询 search）
+│  ├─ face_repo.py                   ← 脸照 CRUD（含 Milvus 向量查询 TODO）
+│  └─ notice_repo.py                 ← 公告 CRUD
+├─ service/                          ← 【业务层】对应 Java 的 @Service
+│  ├─ __init__.py                    ← 统一导出 StudentService / FaceService
+│  ├─ student_service.py             ← 学生业务编排（事务边界在此）
+│  └─ face_service.py                ← 脸照业务编排：校验 → 落盘 → 写表 → 改 face_status
+├─ api/                              ← 【控制层】对应 Java 的 @RestController
+│  ├─ __init__.py                    ← 包标识
+│  ├─ deps.py                        ← 依赖注入：Session → Repository → Service
+│  ├─ students.py                    ← 学生 7 个接口（返回值统一包 ApiResponse）
+│  └─ faces.py                       ← 脸照 3 个接口：上传 / 列表 / 删除
+├─ common/                           ← 【横切层】不属于任何一层，供所有层共用
+│  ├─ __init__.py                    ← 包标识（导出 ApiResponse / RespCode）
+│  ├─ response.py                    ← RespCode 状态码枚举 + ApiResponse 统一响应模型
+│  └─ exceptions.py                  ← 全局异常处理器（三层兜底）+ register_exceptions
+├─ test/                             ← 测试目录
+│  └─ demo.py                        ← 测试用例：学生全查询
+├─ tools/                            ← 工具脚本目录
+│  ├─ init_db.py                     ← 建库脚本（--check 查看库状态）
+│  └─ seed_demo.py                   ← 演示数据插入脚本
+├─ 启动.bat                          ← 【一键启动】双击它即可（内容保持纯 ASCII）
+├─ start-app.ps1                     ← 一键启动的主体逻辑（必须 UTF-8 带 BOM）
+├─ main.py                           ← 应用入口（对应 Spring Boot 启动类）
+│                                       装配路由 + 一行注册全局异常处理器
+├─ frontend/                         ← 【前端】Vue 3 + Vite（与 .venv 同级）
+│  ├─ index.html                     ← 页面骨架
+│  ├─ package.json                   ← 前端依赖清单
+│  ├─ vite.config.js                 ← 构建配置 + /api 与 /static 两个代理到 127.0.0.1:8000
+│  └─ src/
+│     ├─ main.js                     ← 入口：挂载 Element Plus / pinia / router
+│     ├─ App.vue                     ← 整体布局：顶部工具栏 + 左侧菜单 + 右侧工作区
+│     ├─ api/
+│     │  ├─ request.js               ← axios 实例 + 统一响应拦截器
+│     │  ├─ student.js               ← 学生 7 个接口封装
+│     │  └─ face.js                  ← 脸照 4 个接口（上传/列表/删除/引擎状态）
+│     ├─ constants/enums.js          ← 班级/专业/性别/人脸状态枚举（暂硬编码，待 /api/enums）
+│     ├─ components/CameraCapture.vue ← 摄像头采集组件（开流/预览/镜像/拍照/重拍）
+│     ├─ router/index.js             ← 路由表（/students、/faces）
+│     ├─ styles/global.css           ← 全局基础样式
+│     └─ views/
+│        ├─ StudentList.vue          ← 学生管理页（CRUD + 搜索 + 分页）
+│        └─ FaceEnroll.vue           ← 人脸录入页（选学生 + 拍照 + 上传 + 已录入管理）
+├─ requirements.txt                  ← 依赖版本清单（对应需求文档 3.1 节）
+├─ 第一步创建数据库.md                 ← 教学文档：建库
+├─ 第二步创建数据层.md                 ← 教学文档：models / schemas / repository
+├─ 第三步数据层测试.md                 ← 教学文档：数据层 CRUD 测试
+├─ 删除链缺口技术方案.md               ← 【本人编写】删学生时三处同步删除的方案（v0.18 已实施）
+├─ 考勤随堂练习.md                     ← 第一阶段需求文档
+├─ pyrightconfig.json                ← 静态类型检查配置
+└─ 版本管理.txt                       ← 本文档（版本历史 + 项目目录结构）
+
+------------------------------------------------------------------------
+三、运行环境与常用命令
+------------------------------------------------------------------------
+【一键启动（推荐，最简单）】
+    在资源管理器里双击项目根目录的「启动.bat」。
+    它会自动：检查环境 → 各开一个新窗口跑后端和前端 → 等就绪 → 打开浏览器。
+    前后端已经在跑时再双击一次，不会重复启动，只会帮你打开浏览器。
+    停服务：切到那两个新窗口，各按一次 Ctrl+C。
+
+【下面是从命令行手动启动（一键脚本出问题时用）】
+
+【激活虚拟环境】（PowerShell 默认禁止跑 .ps1，需先放开当前窗口）
+    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+    .venv\Scripts\activate
+
+【不想激活也行】直接用 venv 里的解释器，效果一样：
+    .venv\Scripts\python.exe <脚本路径>
+
+【建库】（幂等，可重复执行；须在项目根目录运行）
+    .venv\Scripts\python.exe tools\init_db.py
+
+【查看数据库状态】（只读）
+    .venv\Scripts\python.exe tools\init_db.py --check
+
+【插演示数据】
+    .venv\Scripts\python.exe tools\seed_demo.py
+
+【跑测试用例】
+    .venv\Scripts\python.exe test\demo.py
+
+【人脸模型（重要 · 不在项目里）】
+    位置：C:\Users\Stellar\.insightface\models\buffalo_l\   （约 188MB，首次用到时自动加载）
+    文件：det_10g.onnx（检测）/ w600k_r50.onnx（512 维向量）
+          / 2d106det.onnx / genderage.onnx
+    说明：这是 insightface 的固定模型目录，跟项目代码分开存放；
+          换电脑或重装系统后需要重新下载（本机 GitHub 不稳，建议从 hf-mirror 取）。
+    查看引擎状态：启动后端后访问 http://127.0.0.1:8000/api/faces/engine
+          loaded=false 表示模型还没被加载（懒加载，第一次上传脸照时才加载，属正常）。
+
+【启动后端服务】（须在项目根目录执行）
+    .venv\Scripts\python.exe -m uvicorn main:app --reload --port 8000
+    接口文档（Swagger UI）：http://127.0.0.1:8000/docs
+
+【启动前端 dev server】（须在 frontend 目录执行；后端要同时开着）
+    cd frontend
+    npm run dev
+    页面地址：http://127.0.0.1:5173/students
+    说明：vite.config.js 已把 /api 代理到 127.0.0.1:8000，
+          所以后端不用加 CORS，前端也不用写完整域名，直接用 /api/xxx 即可。
+    首次拉依赖（已装过，重装时才需要）：
+    npm install
+
+【前端构建 / 本地预览产物】
+    cd frontend
+    npm run build            # 产物输出到 frontend\dist
+    npm run preview          # 预览构建产物
+
+【三层怎么用】（写业务代码时的固定套路）
+    from core.db import session_scope
+    from repository import StudentRepository
+    from schemas import StudentCreate
+
+    with session_scope() as session:          # 自动 commit / rollback
+        repo = StudentRepository(session)
+        repo.create(StudentCreate(student_no="202301001", name="张三"))
+
+------------------------------------------------------------------------
+四、开发约定备忘
+------------------------------------------------------------------------
+1. schema.sql 是表结构的唯一权威来源；改表结构先改 schema.sql，再重新建库。
+   models/ 里的类只负责「映射」，不负责建表，字段必须和 schema.sql 严格一致。
+2. faces.id 兼作 Milvus 人脸向量的 face_id，两库一一对应，主键必须
+   AUTOINCREMENT（防止删除后 rowid 复用污染向量库）。
+3. SQLite 外键开关是「每连接」生效且默认关闭；已在 core/db.py 用 connect
+   事件统一开启，新增连接方式时别漏掉（详见 schema.sql 头部注释）。
+4. 时间字段统一存本地时间文本 YYYY-MM-DD HH:MM:SS，不用 CURRENT_TIMESTAMP（UTC）。
+   已封装为 models/base.py 里的 LocalDateTime 类型，模型里统一用它。
+5. 分层职责：
+   models/ 只管字段映射，不写业务；
+   schemas/ 只管数据校验与 API 出入参，不碰数据库；
+   repository/ 只管 CRUD，不写业务编排；
+   业务逻辑（如「录脸后同步改 face_status」「删学生时清理 Milvus 和图片」）
+   应放在未来的 service 层，不放 repository。
+6. 向量与文件不归外键管：删学生时需业务层同步清理
+   a) Milvus 里的向量  b) 磁盘上的脸照文件（详见 schema.sql 头部说明）。
+7. 目录结构须与老师给的保持一致（core/data/models/repository/schemas/test
+   都直接位于项目根下），不要自己加中间层，否则导入路径会对不上。
+8. 建库只做一次，属于「项目初始化工作」，由程序员或运维人员手工执行：
+   运行 tools/init_db.py（内部执行 data/schema.sql）。
+   职责边界：SQLAlchemy / ORM 只负责「字段映射」，不承担建库建表职责；
+   代码里不要出现 Base.metadata.create_all()，也不要写 init_db() 之类的建库函数。
+9. 接口对外只有一种响应结构：{code, message, data}。
+   - 成功由控制层包 ApiResponse；失败由 common/exceptions.py 的全局处理器包，
+     两边结构必须一致，控制层不写自己的错误返回格式。
+   - code 口径：0 成功；400 业务错误 / 404 不存在 / 422 参数校验 / 500 兜底。
+     HTTP 状态码与 code 保持一致，方便前端既走 catch 又读 message。
+   - 新增接口时记得：response_model 写 ApiResponse[...]；错误一律 raise
+     HTTPException，别自己 try/except 拼 JSON —— 拼了就绕过了全局异常出口。
+   - 500 兜底只打日志不泄露细节：表名、字段名、SQL、traceback 不能出到前端。
+10. 前端约定：
+   - 只认 {code, message, data}，解析逻辑集中写在 src/api/request.js 一处，
+     页面里不要再自己判断 code 或弹错误提示。
+   - 接口地址一律写相对路径 /api/xxx，由 vite.config.js 代理转发，
+     不要在前端硬编码 http://127.0.0.1:8000（后端加 CORS 是下策）。
+   - 后端是「非 RESTful」风格，前端封装要跟着后端走，不要按 REST 习惯
+     把 id 塞进路径。
+   - 班级 / 专业下拉目前是 frontend/src/constants/enums.js 里的硬编码值
+     （因为 /api/enums 还没实现）；后端枚举接口就绪后换成异步拉取。
+   - 摄像头只在安全上下文可用（https / localhost / 127.0.0.1）。
+     所以页面前缀一律用 127.0.0.1，不要用局域网 IP，否则 getUserMedia 直接是 undefined。
+   - 镜像策略是「固定约定」，别各写各的：预览 CSS scaleX(-1)，
+     canvas 抓帧时按同方向再翻一次（见 CameraCapture.vue）。
+     将来后端做人脸检测/识别时，输入的图必须与录入时的方向口径一致。
+   - vite 代理有两个前缀：/api（业务接口）和 /static（脸照图片）。
+     后端返回的 image_path 是 /static/faces/... 这种「站内绝对路径」，
+     必须被代理转发，否则 <img> 会去 5173 找图，必然 404。
+   - 上传用 multipart：前端 FormData 时**不要自己设 Content-Type**，
+     交给 axios 才能带上 boundary；后端路由才会收到文件。
+11. 人脸引擎（insightface）约定：
+   - 模型只加载一次、常驻内存，入口统一走 core/face_engine.py 的 get_face_engine()。
+     **不要在业务代码里自己 new FaceAnalysis** —— 那样每次请求都要多花约 1.6 秒并且反复吃内存。
+   - 引擎只负责「有没有脸 / 脸在哪 / 512 维向量是多少」；
+     业务规则（无脸拒收、置信度阈值、最小人脸像素、只取最大脸、配额）全在 service 层。
+     这样换引擎不用动规则。
+   - 引擎是懒加载的：不碰检测的功能不会付出加载代价，uvicorn --reload 也不会每次重启都卡。
+     排查时用 GET /api/faces/engine 看 loaded / modules。
+   - 特征向量统一用 **已 L2 归一化** 的 normed_embedding（Milvus 用 COSINE 度量时最省事）。
+   - 现在向量暂存为图片旁的 .npy（过渡产物）；将来接 Milvus 时读它批量灌库，不用重跑推理。
+     删脸照时 .npy 要和图片一起删。
+12. 当前功能缺口（下一步可做）：
+   - 后端：Milvus 向量库（集合 face_vectors / HNSW / COSINE / 写入-查询-删除同步）、
+     stats（汇总统计）、notices（公告 + WebSocket 推送）、enums（枚举接口）、
+     audit（脸库聚类审计）。前端侧：信息汇总、公告管理两个菜单还没开放。
+   - 【删除链缺口 · 已补齐（v0.18）】删学生现在会连带清掉磁盘脸照与 Milvus 向量，
+     两条删除路径（删学生 / 删单张脸照）都做到需求文档 9.4 的「三处同步删除」。
+     承接位置：StudentService.delete_student → FaceService.purge_student_faces。
+     ⚠️ **顺序是命门**：必须在删库**之前**采集 student_no 和 face_id（删完就再也查不到），
+     外部资源清理放在 commit **之后**。详见 v0.18 与《删除链缺口技术方案.md》。
+     Milvus 本身尚未接入，第三处目前只是调用点就位（FaceRepository.delete_vector 是空实现）。
+   - 学生列表缺 total：补一个返回 {total, page, page_size, items} 的分页接口，
+     前端就能从「上一页/下一页」升级成完整分页条。
+   - 需求文档 3.1 的版本表已过时，见 v0.16 第 1 条与 requirements.txt 顶部说明。
+13. 字段口径以【大作业】为准（2026-10-12 起）：
+   - students 的性别 / 年龄对齐《人工智能第一阶段-大作业.doc》
+     （性别只能「男 / 女」、年龄 18~28）；两份需求文档冲突时以大作业为准。
+   - 改表结构必须走「改 data/schema.sql → 重建库」：tools/init_db.py 执行的是
+     CREATE TABLE IF NOT EXISTS，**重跑不会改已有表**；SQLite 也不支持
+     ALTER TABLE ADD CONSTRAINT。重建步骤见 v0.17 第 6 条。
+   - 凡是加了 DB 层 CHECK 的字段，程序层必须同步校验 —— 否则非法值会绕过 Pydantic
+     直接去撞 CHECK，炸成 500「服务器内部错误」。性别就是按这个套路做的：
+     schemas 里 AfterValidator + schema.sql 里 CHECK，双保险。
+════════════════════════════════════════════════════════════

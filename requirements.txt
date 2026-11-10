@@ -1,0 +1,62 @@
+# =============================================================
+# 学生刷脸考勤系统 —— 后端依赖版本管理
+# 对应需求文档 3.1 节技术栈
+#
+# 环境：Windows + Python 3.11.9（项目自带 .venv）
+#
+# 【2026-09-24 版本策略修订 · 重要】
+# 需求文档 3.1 里 pin 的版本已经装不上了 —— 那些"难点"在新版本里都解决了，
+# 而旧版本在 Windows 上根本装不了。实测结论：
+#
+#   1) milvus-lite 2.5（C++ 内核版）**不支持 Windows**，装不上。
+#      3.x 已被官方用纯 Python 重写，明确支持 Windows。
+#   2) insightface 0.7.x / 1.0.1 要本地编译 Cython 扩展（需要 MSVC 工具链）；
+#      2.0 是 py3-none-any 的纯 Python 轮子，开箱即用。
+#   3) numpy 原来锁 <2.0 是为了躲兼容冲突；
+#      实测 insightface 2.0 + onnxruntime 1.30 + opencv 全部兼容 numpy 2.x，
+#      **不需要再降级**（本机就是 numpy 2.4.6，实测跑通）。
+#   4) 模型 buffalo_l 从 GitHub releases 下载（本机实测可达；hf-mirror.com 可作备用源）。
+#
+# 安装方式（在项目根目录，用 .venv 的 Python）：
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+# =============================================================
+
+# ---- Web 框架 / WebSocket ----
+fastapi==0.136.*
+uvicorn>=0.30
+websockets==17.1
+# FastAPI 收 multipart 文件上传（File / Form 参数）的运行时依赖。
+# 不装的话，带 File(...) 的路由会在启动/调用时报错。
+python-multipart>=0.0.20
+
+# ---- ORM / 数据校验 ----
+SQLAlchemy==2.0.*
+pydantic>=2.0
+
+# ---- 数据处理 ----
+# 【修订】原为 numpy>=1.26,<2.0；实测新版人脸链路全兼容 numpy 2，锁 <2.0 已无必要。
+#         本机实装 2.4.6。将来若遇到不兼容的库再回来收紧。
+numpy>=2.0
+
+# ---- 人脸识别（已于 2026-09-24 实装并验证） ----
+# insightface 2.0 是纯 Python 轮子（py3-none-any），不需要编译器。
+# 它的模型 buffalo_l（约 280MB）首次运行时自动下到 ~/.insightface/models/。
+insightface>=2.0
+# onnxruntime 是 insightface 的推理后端，CPU 版即可（本机无 CUDA）。
+# 实装 1.30.0；providers = ['CPUExecutionProvider']
+onnxruntime>=1.30
+# opencv-python 是 insightface 图像预处理的依赖（原文档写 >=4.10 仍然成立）。实装 5.0.0.93
+opencv-python>=4.10
+
+# ---- 向量库（尚未安装 · 下一步再装） ----
+# 【修订】原为 pymilvus[milvus_lite]==2.5.* —— 2.x 的 milvus-lite 在 Windows 上装不了。
+#         改走 3.x：milvus-lite 3.x 用纯 Python 实现，支持 Windows，
+#         核心依赖 pyarrow / numpy / faiss-cpu / grpcio。
+#         本轮只做了人脸检测，所以下面两行先注释掉，等接 Milvus 时再装：
+# pymilvus[milvus_lite]>=3.0
+# faiss-cpu>=1.11
+
+# ---- 后续阶段才用（尚未安装、尚未验证） ----
+# 汇总统计与脸库聚类审计会用到，等做到那一步再装并实测版本。
+# pandas
+# scikit-learn
